@@ -1,0 +1,569 @@
+import { useState, useRef } from "react";
+import { z } from "zod";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { MessageSquare, CheckCircle2, XCircle, Pencil, Trash2, Heart } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { toast } from "sonner";
+import { useLanguage } from "@/i18n/LanguageContext";
+
+const getAuthorToken = (): string => {
+  let token = localStorage.getItem("annotation_author_token");
+  if (!token) {
+    token = crypto.randomUUID();
+    localStorage.setItem("annotation_author_token", token);
+  }
+  return token;
+};
+
+interface ImageAnnotatorProps {
+  image: {
+    id: string;
+    image_url: string;
+    image_name: string;
+    approved: boolean;
+    approved_at: string | null;
+  };
+  annotations: Array<{
+    id: string;
+    author_name: string;
+    content: string;
+    position_x: number;
+    position_y: number;
+    resolved: boolean;
+    created_at: string;
+    reply?: string | null;
+    reply_at?: string | null;
+    author_token?: string | null;
+  }>;
+  onAddAnnotation: (
+    imageId: string,
+    authorName: string,
+    authorEmail: string,
+    content: string,
+    positionX: number,
+    positionY: number,
+    authorToken: string
+  ) => Promise<void>;
+  onApproveImage: (imageId: string, approved: boolean) => Promise<void>;
+  onReplyAnnotation?: (annotationId: string, reply: string) => Promise<void>;
+  onEditAnnotation?: (annotationId: string, content: string) => Promise<void>;
+  onDeleteAnnotation?: (annotationId: string) => Promise<void>;
+  isOwner?: boolean;
+  isFavorite?: boolean;
+  onToggleFavorite?: (imageId: string) => Promise<void>;
+  secureImageUrl?: string; // URL from edge function with baked-in watermark
+}
+
+export const ImageAnnotator = ({ 
+  image, 
+  annotations, 
+  onAddAnnotation, 
+  onApproveImage, 
+  onReplyAnnotation, 
+  onEditAnnotation,
+  onDeleteAnnotation,
+  isOwner = false,
+  isFavorite = false,
+  onToggleFavorite,
+  secureImageUrl
+}: ImageAnnotatorProps) => {
+  const { t, language } = useLanguage();
+  const [showDialog, setShowDialog] = useState(false);
+  const [clickPosition, setClickPosition] = useState<{ x: number; y: number } | null>(null);
+  const [authorName, setAuthorName] = useState("");
+  const [authorEmail, setAuthorEmail] = useState("");
+  const [comment, setComment] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [replyingTo, setReplyingTo] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const imageRef = useRef<HTMLDivElement>(null);
+  const authorToken = getAuthorToken();
+
+  // Input validation schemas
+  const annotationSchema = z.object({
+    author_name: z.string().trim().min(1, t("nameRequired")).max(100),
+    author_email: z.string().trim().max(255).email().optional().or(z.literal("")),
+    content: z.string().trim().min(1, t("yourComment")).max(2000),
+  });
+
+  const replySchema = z.string().trim().min(1).max(2000);
+
+  const handleImageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!imageRef.current) return;
+
+    const rect = imageRef.current.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * 100;
+    const y = ((e.clientY - rect.top) / rect.height) * 100;
+
+    setClickPosition({ x, y });
+    setShowDialog(true);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clickPosition) return;
+
+    const validation = annotationSchema.safeParse({
+      author_name: authorName,
+      author_email: authorEmail || "",
+      content: comment,
+    });
+
+    if (!validation.success) {
+      toast.error(validation.error.errors[0].message);
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      await onAddAnnotation(
+        image.id,
+        validation.data.author_name,
+        validation.data.author_email || "",
+        validation.data.content,
+        clickPosition.x,
+        clickPosition.y,
+        authorToken
+      );
+
+      setShowDialog(false);
+      setAuthorName("");
+      setAuthorEmail("");
+      setComment("");
+      setClickPosition(null);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleEdit = async (annotationId: string) => {
+    if (!onEditAnnotation) return;
+    
+    const validation = replySchema.safeParse(editText);
+    if (!validation.success) {
+      toast.error(validation.error.errors[0].message);
+      return;
+    }
+    
+    await onEditAnnotation(annotationId, validation.data);
+    setEditingId(null);
+    setEditText("");
+  };
+
+  const handleDelete = async (annotationId: string) => {
+    if (!onDeleteAnnotation) return;
+    if (window.confirm(t("confirmDeleteComment"))) {
+      await onDeleteAnnotation(annotationId);
+    }
+  };
+
+  const canModifyAnnotation = (annotation: { author_token?: string | null }) => {
+    return annotation.author_token === authorToken;
+  };
+
+  const unresolvedAnnotations = annotations.filter((a) => !a.resolved);
+  const locale = language === "pt" ? "pt-BR" : "en-US";
+
+  return (
+    <div className="space-y-6">
+      {/* Favorite Button */}
+      {onToggleFavorite && (
+        <Button
+          variant={isFavorite ? "default" : "outline"}
+          size="lg"
+          className={`w-full gap-2 ${isFavorite ? "bg-red-500 hover:bg-red-600 text-white" : ""}`}
+          onClick={() => onToggleFavorite(image.id)}
+        >
+          <Heart className={`h-5 w-5 ${isFavorite ? "fill-white" : ""}`} />
+          {isFavorite ? t("favorite") : t("markAsFavorite")}
+        </Button>
+      )}
+
+      {/* Approval Status */}
+      {image.approved ? (
+        <div className="flex items-center justify-between gap-2 p-4 bg-green-50 dark:bg-green-950 border border-green-200 dark:border-green-800 rounded-lg">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-5 w-5 text-green-600 dark:text-green-400" />
+            <span className="text-sm font-medium text-green-900 dark:text-green-100">
+              {t("imageApproved")} {image.approved_at && `${t("on")} ${new Date(image.approved_at).toLocaleDateString(locale)}`}
+            </span>
+          </div>
+          <Button 
+            variant="outline"
+            size="sm"
+            onClick={() => onApproveImage(image.id, false)}
+            className="text-destructive hover:text-destructive"
+          >
+            <XCircle className="h-4 w-4 mr-1" />
+            {t("reject")}
+          </Button>
+        </div>
+      ) : image.approved_at ? (
+        <div className="flex items-center justify-between gap-2 p-4 bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-800 rounded-lg">
+          <div className="flex items-center gap-2">
+            <XCircle className="h-5 w-5 text-red-600 dark:text-red-400" />
+            <span className="text-sm font-medium text-red-900 dark:text-red-100">
+              {t("imageRejectedOn")} {new Date(image.approved_at).toLocaleDateString(locale)}
+            </span>
+          </div>
+          <Button 
+            variant="outline"
+            size="sm"
+            onClick={() => onApproveImage(image.id, true)}
+            className="text-green-600 hover:text-green-600"
+          >
+            <CheckCircle2 className="h-4 w-4 mr-1" />
+            {t("approve")}
+          </Button>
+        </div>
+      ) : (
+        <div className="flex gap-2">
+          <Button 
+            onClick={() => onApproveImage(image.id, true)}
+            className="flex-1"
+            size="lg"
+          >
+            <CheckCircle2 className="h-5 w-5 mr-2" />
+            {t("approveImage")}
+          </Button>
+          <Button 
+            variant="destructive"
+            onClick={() => onApproveImage(image.id, false)}
+            size="lg"
+          >
+            <XCircle className="h-5 w-5 mr-2" />
+            {t("reject")}
+          </Button>
+        </div>
+      )}
+
+      <Card className="shadow-elegant">
+        <CardContent className="p-6">
+          <div className="mb-4 flex items-center justify-between">
+            <h3 className="text-lg font-semibold">{image.image_name}</h3>
+            <p className="text-sm text-muted-foreground">
+              {t("clickToAddComment")}
+            </p>
+          </div>
+
+          <div
+            ref={imageRef}
+            className="relative cursor-crosshair rounded-lg overflow-hidden border-2 border-border hover:border-primary transition-colors"
+            onClick={handleImageClick}
+          >
+            {secureImageUrl ? (
+              // Use secure watermarked image from edge function (SVG with embedded watermark)
+              <img
+                src={secureImageUrl}
+                alt={image.image_name}
+                className="w-full"
+                draggable={false}
+                onContextMenu={(e) => e.preventDefault()}
+                style={{ userSelect: 'none' }}
+              />
+            ) : (
+              // Fallback for owner view - show original with CSS watermark
+              <>
+                <img
+                  src={image.image_url}
+                  alt={image.image_name}
+                  className="w-full"
+                  draggable={false}
+                />
+                {/* Watermark overlay - only shown when not using secure URL */}
+                <div className="absolute inset-0 pointer-events-none overflow-hidden select-none">
+                  <div className="absolute inset-0 flex items-center justify-center" style={{ transform: 'rotate(-30deg)' }}>
+                    <div className="grid gap-16" style={{ width: '200%', height: '200%', marginTop: '-25%', marginLeft: '-25%' }}>
+                      {Array.from({ length: 8 }).map((_, rowIndex) => (
+                        <div key={rowIndex} className="flex gap-16 justify-center">
+                          {Array.from({ length: 6 }).map((_, colIndex) => (
+                            <span
+                              key={colIndex}
+                              className="text-2xl font-bold whitespace-nowrap"
+                              style={{
+                                color: 'rgba(128, 128, 128, 0.15)',
+                                textShadow: '0 0 1px rgba(0,0,0,0.1)',
+                                letterSpacing: '0.1em',
+                              }}
+                            >
+                              REVU • REVISÃO
+                            </span>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {unresolvedAnnotations.map((annotation) => (
+              <div
+                key={annotation.id}
+                className="absolute transform -translate-x-1/2 -translate-y-1/2"
+                style={{
+                  left: `${annotation.position_x}%`,
+                  top: `${annotation.position_y}%`,
+                }}
+              >
+                <div className="relative group">
+                  <div className="w-8 h-8 rounded-full bg-primary shadow-glow flex items-center justify-center animate-pulse">
+                    <MessageSquare className="h-4 w-4 text-primary-foreground" />
+                  </div>
+                  
+                  <div className="absolute left-10 top-0 w-64 p-3 bg-card border border-border rounded-lg shadow-elegant opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10">
+                    <p className="font-semibold text-sm mb-1">{annotation.author_name}</p>
+                    <p className="text-sm text-muted-foreground mb-2">
+                      {new Date(annotation.created_at).toLocaleString(locale)}
+                    </p>
+                    <p className="text-sm">{annotation.content}</p>
+                    {annotation.reply && (
+                      <div className="mt-2 pt-2 border-t border-border">
+                        <p className="font-semibold text-xs text-muted-foreground mb-1">{t("reply")}:</p>
+                        <p className="text-sm">{annotation.reply}</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      {annotations.length > 0 && (
+        <Card className="shadow-elegant">
+          <CardContent className="p-6">
+            <h4 className="font-semibold mb-4">
+              {t("commentsPlural")} ({unresolvedAnnotations.length} {unresolvedAnnotations.length !== 1 ? t("pendingCountPlural") : t("pendingCount")})
+            </h4>
+            <div className="space-y-3 max-h-96 overflow-y-auto">
+              {annotations.map((annotation) => (
+                <div
+                  key={annotation.id}
+                  className={`p-4 rounded-lg border ${
+                    annotation.resolved
+                      ? "bg-green-50 dark:bg-green-950/20 border-green-200 dark:border-green-800"
+                      : "bg-card border-border"
+                  }`}
+                >
+                  <div className="flex items-start justify-between mb-2">
+                    <div>
+                      <p className="font-medium text-sm">{annotation.author_name}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {new Date(annotation.created_at).toLocaleString(locale)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {canModifyAnnotation(annotation) && !annotation.resolved && (
+                        <>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7"
+                            onClick={() => {
+                              setEditingId(annotation.id);
+                              setEditText(annotation.content);
+                            }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-destructive hover:text-destructive"
+                            onClick={() => handleDelete(annotation.id)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </>
+                      )}
+                      {annotation.resolved && (
+                        <div className="flex items-center gap-1 text-green-600 dark:text-green-400">
+                          <CheckCircle2 className="h-4 w-4" />
+                          <span className="text-xs font-medium">{t("resolved")}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  
+                  {editingId === annotation.id ? (
+                    <div className="space-y-2">
+                      <Textarea
+                        value={editText}
+                        onChange={(e) => setEditText(e.target.value)}
+                        rows={3}
+                        className="text-sm"
+                      />
+                      <div className="flex gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setEditingId(null);
+                            setEditText("");
+                          }}
+                        >
+                          {t("cancel")}
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => handleEdit(annotation.id)}
+                          disabled={!editText.trim()}
+                        >
+                          {t("save")}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-sm mb-3">{annotation.content}</p>
+                  )}
+                  
+                  {annotation.reply && editingId !== annotation.id && (
+                    <div className="mt-3 pt-3 border-t border-border/50 bg-muted/30 -mx-4 -mb-4 px-4 py-3 rounded-b-lg">
+                      <p className="font-semibold text-xs text-muted-foreground mb-1">
+                        {t("providerReply")}
+                      </p>
+                      <p className="text-sm">{annotation.reply}</p>
+                      {annotation.reply_at && (
+                        <p className="text-xs text-muted-foreground mt-1">
+                          {new Date(annotation.reply_at).toLocaleString(locale)}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {isOwner && !annotation.resolved && !annotation.reply && editingId !== annotation.id && (
+                    <div className="mt-3">
+                      {replyingTo === annotation.id ? (
+                        <div className="space-y-2">
+                          <Textarea
+                            placeholder={t("writeYourReply")}
+                            value={replyText}
+                            onChange={(e) => setReplyText(e.target.value)}
+                            rows={3}
+                            className="text-sm"
+                          />
+                          <div className="flex gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                setReplyingTo(null);
+                                setReplyText("");
+                              }}
+                            >
+                              {t("cancel")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              onClick={async () => {
+                                if (!onReplyAnnotation) return;
+                                const validation = replySchema.safeParse(replyText);
+                                if (!validation.success) {
+                                  toast.error(validation.error.errors[0].message);
+                                  return;
+                                }
+                                await onReplyAnnotation(annotation.id, validation.data);
+                                setReplyingTo(null);
+                                setReplyText("");
+                              }}
+                              disabled={!replyText.trim()}
+                            >
+                              {t("sendAndResolve")}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setReplyingTo(annotation.id)}
+                        >
+                          {t("reply")}
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      <Dialog open={showDialog} onOpenChange={setShowDialog}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("addComment")}</DialogTitle>
+            <DialogDescription>
+              {t("addCommentDesc")}
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="author-name">{t("fullName")} *</Label>
+              <Input
+                id="author-name"
+                placeholder={t("yourName")}
+                value={authorName}
+                onChange={(e) => setAuthorName(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="author-email">{t("emailOptional")}</Label>
+              <Input
+                id="author-email"
+                type="email"
+                placeholder={t("emailPlaceholder")}
+                value={authorEmail}
+                onChange={(e) => setAuthorEmail(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="comment">{t("yourComment")} *</Label>
+              <Textarea
+                id="comment"
+                placeholder={t("yourCommentPlaceholder")}
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+                rows={4}
+                required
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setShowDialog(false)}
+                className="flex-1"
+              >
+                {t("cancel")}
+              </Button>
+              <Button type="submit" disabled={isSubmitting} className="flex-1">
+                {isSubmitting ? t("sending") : t("addComment")}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+};

@@ -1,0 +1,4 @@
+project_id = "ylgmeaggchfblwpqnxev"
+
+[functions.serve-watermarked-image]
+verify_jwt = false
