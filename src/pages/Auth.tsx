@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -36,39 +37,51 @@ const Auth = () => {
   const handleSignUp = async (email: string, password: string, fullName: string) => {
     const redirectUrl = `${window.location.origin}/dashboard`;
     
-    const { error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: {
-        emailRedirectTo: redirectUrl,
-        data: {
-          full_name: fullName,
+    try {
+      const { error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          emailRedirectTo: redirectUrl,
+          data: {
+            full_name: fullName,
+          }
         }
+      });
+
+      if (error) {
+        toast.error(error.message);
+        return { error };
       }
-    });
 
-    if (error) {
-      toast.error(error.message);
-      return { error };
+      toast.success(t("accountCreated"));
+      return { error: null };
+    } catch (err: any) {
+      console.error("Erro ao criar conta:", err);
+      toast.error(err?.message || "Ocorreu um erro inesperado ao sincronizar com o banco de dados.");
+      return { error: err };
     }
-
-    toast.success(t("accountCreated"));
-    return { error: null };
   };
 
   const handleSignIn = async (email: string, password: string) => {
-    const { error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
+    try {
+      const { error } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
 
-    if (error) {
-      toast.error(error.message);
-      return { error };
+      if (error) {
+        toast.error(error.message);
+        return { error };
+      }
+
+      toast.success(t("loginSuccess"));
+      return { error: null };
+    } catch (err: any) {
+      console.error("Erro ao fazer login:", err);
+      toast.error(err?.message || "Ocorreu um erro inesperado ao sincronizar com o banco de dados.");
+      return { error: err };
     }
-
-    toast.success(t("loginSuccess"));
-    return { error: null };
   };
 
   return (

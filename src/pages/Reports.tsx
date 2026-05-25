@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -63,11 +64,31 @@ const Reports = () => {
 
       if (projectsError) throw projectsError;
 
-      const { data: images, error: imagesError } = await supabase
-        .from("project_images")
-        .select("project_id, approved");
+      let images: any[] = [];
+      try {
+        const { data, error: imagesError } = await supabase
+          .from("project_images")
+          .select("project_id, approved");
 
-      if (imagesError) throw imagesError;
+        if (imagesError) throw imagesError;
+        images = data || [];
+      } catch (err: any) {
+        const errMsg = err?.message || "";
+        if (errMsg.includes("approved") || errMsg.includes("does not exist") || errMsg.includes("não existe")) {
+          console.warn("Coluna 'approved' não encontrada no Reports. Carregando dados sem ela...");
+          const { data, error: fallbackError } = await supabase
+            .from("project_images")
+            .select("project_id");
+          
+          if (fallbackError) throw fallbackError;
+          images = (data || []).map(img => ({
+            ...img,
+            approved: false
+          }));
+        } else {
+          throw err;
+        }
+      }
 
       const stats: ProjectStats[] = (projects || []).map((project) => {
         const projectImages = (images || []).filter(

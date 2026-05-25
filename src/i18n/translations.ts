@@ -195,6 +195,7 @@ export const translations = {
     yourComment: "Seu comentário",
     yourCommentPlaceholder: "Descreva o que precisa ser alterado...",
     sending: "Enviando...",
+    savingImagesDisabled: "O salvamento ou download de imagens está desativado nesta página para proteção de direitos autorais.",
     
     // Reports Page
     loadingReports: "Carregando relatórios...",
@@ -402,6 +403,7 @@ export const translations = {
     yourComment: "Your comment",
     yourCommentPlaceholder: "Describe what needs to be changed...",
     sending: "Sending...",
+    savingImagesDisabled: "Image saving or downloading is disabled on this page to protect copyright.",
     
     // Reports Page
     loadingReports: "Loading reports...",

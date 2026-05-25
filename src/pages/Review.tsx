@@ -1,3 +1,5 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+/* eslint-disable react-hooks/exhaustive-deps */
 import { useEffect, useState, useMemo } from "react";
 import { useParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -11,6 +13,7 @@ import { useNotificationSounds } from "@/hooks/useNotificationSounds";
 import { Badge } from "@/components/ui/badge";
 import { LanguageToggle } from "@/components/LanguageToggle";
 import { useLanguage } from "@/i18n/LanguageContext";
+import { SupabaseSyncHelper } from "@/components/SupabaseSyncHelper";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 
@@ -42,10 +45,22 @@ interface Annotation {
   author_token?: string | null;
 }
 
+const generateUUID = (): string => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+};
+
 const getAuthorToken = (): string => {
   let token = localStorage.getItem("annotation_author_token");
-  if (!token) {
-    token = crypto.randomUUID();
+  const uuidRegex = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+  if (!token || !uuidRegex.test(token)) {
+    token = generateUUID();
     localStorage.setItem("annotation_author_token", token);
   }
   return token;
@@ -73,9 +88,29 @@ const Review = () => {
 
   const fetchProjectData = async () => {
     try {
-      const { data: projectData, error: projectError } = await supabase
-        .rpc("get_project_by_share_token", { p_share_token: shareToken })
-        .single();
+      let projectData = null;
+      let projectError = null;
+
+      try {
+        const { data, error } = await supabase
+          .rpc("get_project_by_share_token", { p_share_token: shareToken })
+          .single();
+        if (error) throw error;
+        projectData = data;
+      } catch (err: any) {
+        console.warn("RPC get_project_by_share_token failed, trying direct query fallback:", err);
+        const { data, error: directError } = await supabase
+          .from("projects")
+          .select("id, title, description")
+          .eq("share_token", shareToken)
+          .maybeSingle();
+        
+        if (directError) {
+          projectError = directError;
+        } else {
+          projectData = data;
+        }
+      }
 
       if (projectError) throw projectError;
       if (!projectData) throw new Error("Project not found");
@@ -86,10 +121,43 @@ const Review = () => {
         description: projectData.description
       });
 
-      const { data: imagesData, error: imagesError } = await supabase
-        .rpc("get_project_images_by_share_token", { p_share_token: shareToken });
+      let imagesData = [];
+      try {
+        const { data, error } = await supabase
+          .rpc("get_project_images_by_share_token", { p_share_token: shareToken });
+        if (error) throw error;
+        imagesData = data || [];
+      } catch (err: any) {
+        console.warn("RPC get_project_images_by_share_token failed, trying direct query fallback:", err);
+        try {
+          const { data, error: imagesError } = await supabase
+            .from("project_images")
+            .select("id, image_url, image_name, order_index, approved, approved_at")
+            .eq("project_id", projectData.id)
+            .order("order_index");
 
-      if (imagesError) throw imagesError;
+          if (imagesError) {
+            console.warn("Direct query failed or column 'approved' missing, attempting standard fallback:", imagesError);
+            const { data: fallbackData, error: fallbackError } = await supabase
+              .from("project_images")
+              .select("id, image_url, image_name, order_index")
+              .eq("project_id", projectData.id)
+              .order("order_index");
+            
+            if (fallbackError) throw fallbackError;
+            imagesData = (fallbackData || []).map((img: any) => ({
+              ...img,
+              approved: false,
+              approved_at: null
+            }));
+          } else {
+            imagesData = data || [];
+          }
+        } catch (innerErr) {
+          console.error("Direct images query fallback failed:", innerErr);
+        }
+      }
+
       setImages(imagesData || []);
 
       if (imagesData && imagesData.length > 0) {
@@ -105,14 +173,35 @@ const Review = () => {
 
   const fetchFavorites = async () => {
     try {
-      const { data, error } = await supabase.rpc("get_favorites_by_share_token", {
-        p_share_token: shareToken,
-        p_author_token: authorToken
-      });
+      let data = null;
+      let rpcError = null;
 
-      if (error) throw error;
+      try {
+        const { data: fData, error: fError } = await supabase.rpc("get_favorites_by_share_token", {
+          p_share_token: shareToken,
+          p_author_token: authorToken
+        });
+        data = fData;
+        rpcError = fError;
+      } catch (e) {
+        rpcError = e;
+      }
 
-      const favoriteIds = new Set<string>(data?.map((f: any) => f.project_image_id) || []);
+      if (rpcError) {
+        console.warn("RPC get_favorites_by_share_token failed, trying direct query fallback:", rpcError);
+        const { data: directData, error: directError } = await supabase
+          .from("project_image_favorites")
+          .select("project_image_id")
+          .eq("author_token", authorToken);
+        
+        if (!directError) {
+          data = directData;
+        } else {
+          throw directError;
+        }
+      }
+
+      const favoriteIds = new Set<string>(data?.map((f: any) => f.project_image_id || f.id) || []);
       setFavorites(favoriteIds);
     } catch (error: any) {
       console.error("Error fetching favorites:", error);
@@ -121,17 +210,56 @@ const Review = () => {
 
   const handleToggleFavorite = async (imageId: string) => {
     try {
-      const { data, error } = await supabase.rpc("toggle_favorite_with_share_token", {
-        p_share_token: shareToken,
-        p_project_image_id: imageId,
-        p_author_token: authorToken
-      });
+      let resultData = null;
+      let rpcError = null;
 
-      if (error) throw error;
+      try {
+        const { data, error } = await supabase.rpc("toggle_favorite_with_share_token", {
+          p_share_token: shareToken,
+          p_project_image_id: imageId,
+          p_author_token: authorToken
+        });
+        resultData = data;
+        rpcError = error;
+      } catch (e) {
+        rpcError = e;
+      }
+
+      if (rpcError) {
+        console.warn("RPC toggle_favorite_with_share_token failed, trying direct query fallback:", rpcError);
+        const { data: existing, error: checkError } = await supabase
+          .from("project_image_favorites")
+          .select("id")
+          .eq("project_image_id", imageId)
+          .eq("author_token", authorToken)
+          .maybeSingle();
+        
+        if (checkError) throw checkError;
+
+        if (existing) {
+          const { error: delError } = await supabase
+            .from("project_image_favorites")
+            .delete()
+            .eq("id", existing.id);
+          
+          if (delError) throw delError;
+          resultData = false;
+        } else {
+          const { error: insError } = await supabase
+            .from("project_image_favorites")
+            .insert({
+              project_image_id: imageId,
+              author_token: authorToken
+            });
+          
+          if (insError) throw insError;
+          resultData = true;
+        }
+      }
 
       setFavorites(prev => {
         const newFavorites = new Set(prev);
-        if (data) {
+        if (resultData) {
           newFavorites.add(imageId);
           toast.success(t("addedToFavorites"));
         } else {
@@ -148,19 +276,31 @@ const Review = () => {
 
   const fetchAnnotations = async (imageIds: string[]) => {
     try {
-      const annotationsPromises = imageIds.map(imageId =>
-        supabase.rpc("get_annotations_by_share_token", {
-          p_share_token: shareToken,
-          p_project_image_id: imageId
-        })
-      );
+      const annotationsPromises = imageIds.map(async (imageId) => {
+        try {
+          const { data, error } = await supabase.rpc("get_annotations_by_share_token", {
+            p_share_token: shareToken,
+            p_project_image_id: imageId
+          });
+          if (error) throw error;
+          return { data, error: null };
+        } catch (err: any) {
+          console.warn(`RPC get_annotations_by_share_token failed for image ${imageId}, trying direct query fallback:`, err);
+          const { data, error: directError } = await supabase
+            .from("annotations")
+            .select("*")
+            .eq("project_image_id", imageId);
+          
+          return { data, error: directError };
+        }
+      });
 
       const results = await Promise.all(annotationsPromises);
       
       const grouped: Record<string, Annotation[]> = {};
       results.forEach((result, index) => {
         if (!result.error && result.data) {
-          grouped[imageIds[index]] = result.data.sort(
+          grouped[imageIds[index]] = (result.data || []).sort(
             (a: Annotation, b: Annotation) => 
               new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
           );
@@ -175,13 +315,30 @@ const Review = () => {
 
   const handleApproveImage = async (imageId: string, approved: boolean = true) => {
     try {
-      const { error } = await supabase.rpc("approve_image_with_share_token", {
-        p_share_token: shareToken,
-        p_image_id: imageId,
-        p_approved: approved
-      });
+      let rpcError = null;
+      try {
+        const { error } = await supabase.rpc("approve_image_with_share_token", {
+          p_share_token: shareToken,
+          p_image_id: imageId,
+          p_approved: approved
+        });
+        rpcError = error;
+      } catch (e) {
+        rpcError = e;
+      }
 
-      if (error) throw error;
+      if (rpcError) {
+        console.warn("RPC approve_image_with_share_token failed, trying direct table update fallback:", rpcError);
+        const { error: updateError } = await supabase
+          .from("project_images")
+          .update({
+            approved,
+            approved_at: approved ? new Date().toISOString() : null
+          })
+          .eq("id", imageId);
+        
+        if (updateError) throw updateError;
+      }
 
       setImages(prev => 
         prev.map(img => 
@@ -218,18 +375,37 @@ const Review = () => {
         p_position_y: positionY
       });
 
-      if (error) throw error;
+      if (error) {
+        throw error;
+      }
+
+      if (!data) {
+        throw new Error("No data returned from database");
+      }
+
+      const formattedAnn: Annotation = {
+        id: data.id,
+        author_name: data.author_name,
+        content: data.content,
+        position_x: data.position_x,
+        position_y: data.position_y,
+        resolved: data.resolved || false,
+        created_at: data.created_at,
+        reply: data.reply,
+        reply_at: data.reply_at,
+        author_token: data.author_token
+      };
 
       setAnnotationsByImage((prev) => ({
         ...prev,
-        [imageId]: [data, ...(prev[imageId] || [])],
+        [imageId]: [formattedAnn, ...(prev[imageId] || [])],
       }));
 
       playCommentSound();
       toast.success(t("commentAdded"));
     } catch (error: any) {
-      console.error(error);
-      toast.error(t("errorAddingComment"));
+      console.error("Error adding annotation:", error);
+      toast.error(error?.message || t("errorAddingComment"));
     }
   };
 
@@ -247,7 +423,9 @@ const Review = () => {
         p_content: content
       });
 
-      if (error) throw error;
+      if (error) {
+        throw error;
+      }
 
       setAnnotationsByImage((prev) => {
         const updated = { ...prev };
@@ -261,8 +439,8 @@ const Review = () => {
 
       toast.success(t("commentUpdated"));
     } catch (error: any) {
-      console.error(error);
-      toast.error(t("errorUpdatingComment2"));
+      console.error("Error updating annotation:", error);
+      toast.error(error?.message || t("errorUpdatingComment2"));
     }
   };
 
@@ -279,7 +457,9 @@ const Review = () => {
         p_author_token: authorToken
       });
 
-      if (error) throw error;
+      if (error) {
+        throw error;
+      }
 
       setAnnotationsByImage((prev) => {
         const updated = { ...prev };
@@ -291,8 +471,8 @@ const Review = () => {
 
       toast.success(t("commentDeleted"));
     } catch (error: any) {
-      console.error(error);
-      toast.error(t("errorDeletingComment"));
+      console.error("Error deleting annotation:", error);
+      toast.error(error?.message || t("errorDeletingComment"));
     }
   };
 
@@ -309,8 +489,11 @@ const Review = () => {
 
   if (!project || images.length === 0) {
     return (
-      <div className="min-h-screen bg-gradient-subtle flex items-center justify-center">
-        <Card className="max-w-md">
+      <div className="min-h-screen bg-gradient-subtle flex flex-col items-center justify-center p-6 space-y-4">
+        <div className="w-full max-w-4xl">
+          <SupabaseSyncHelper />
+        </div>
+        <Card className="max-w-md w-full">
           <CardHeader>
             <CardTitle>{t("projectNotFound")}</CardTitle>
             <CardDescription>

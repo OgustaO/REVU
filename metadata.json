@@ -1,0 +1,8 @@
+{
+  "name": "Revu",
+  "description": "Plataforma profissional para designers compartilharem projetos e receberem feedback direto nas imagens",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

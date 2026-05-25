@@ -1,6 +1,7 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, safeUpload } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -93,6 +94,38 @@ const NewProject = () => {
     setLoading(true);
 
     try {
+      // Garantir que o perfil do usuário exista para evitar violações de chave estrangeira (FK)
+      const userId = session.user.id;
+      const userEmail = session.user.email || "";
+      const fullName = session.user.user_metadata?.full_name || userEmail.split("@")[0] || "User";
+
+      try {
+        const { data: profileCheck } = await supabase
+          .from("profiles")
+          .select("id")
+          .eq("id", userId)
+          .maybeSingle();
+
+        if (!profileCheck) {
+          console.log("Perfil não encontrado em public.profiles, criando...");
+          const { error: profileError } = await supabase
+            .from("profiles")
+            .insert({
+              id: userId,
+              full_name: fullName,
+              email: userEmail,
+            });
+          
+          if (profileError) {
+            console.error("Erro ao criar perfil do usuário:", profileError);
+          } else {
+            console.log("Perfil criado com sucesso!");
+          }
+        }
+      } catch (profileErr) {
+        console.warn("Aviso ao obter/criar perfil do usuário:", profileErr);
+      }
+
       const { data: project, error: projectError } = await supabase
         .from("projects")
         .insert({
@@ -111,9 +144,11 @@ const NewProject = () => {
         const coverExt = coverFile.name.split(".").pop();
         const coverFileName = `${project.id}/cover.${coverExt}`;
 
-        const { error: coverUploadError } = await supabase.storage
-          .from("project-images")
-          .upload(coverFileName, coverCompressed);
+        const { error: coverUploadError } = await safeUpload(
+          "project-images",
+          coverFileName,
+          coverCompressed
+        );
 
         if (coverUploadError) throw coverUploadError;
 
@@ -143,16 +178,20 @@ const NewProject = () => {
         const privateStoragePath = `${project.id}/${crypto.randomUUID()}.${fileExt}`;
 
         // Upload to private bucket for security
-        const { error: uploadError } = await supabase.storage
-          .from("project-images-private")
-          .upload(privateStoragePath, compressedFile);
+        const { error: uploadError } = await safeUpload(
+          "project-images-private",
+          privateStoragePath,
+          compressedFile
+        );
 
         if (uploadError) {
           console.error("Private bucket upload failed, falling back to public:", uploadError);
           // Fallback to public bucket if private doesn't exist yet
-          const { error: publicUploadError } = await supabase.storage
-            .from("project-images")
-            .upload(privateStoragePath, compressedFile);
+          const { error: publicUploadError } = await safeUpload(
+            "project-images",
+            privateStoragePath,
+            compressedFile
+          );
           
           if (publicUploadError) throw publicUploadError;
 
@@ -196,8 +235,17 @@ const NewProject = () => {
       toast.success(t("projectCreatedSaved", { size: savedSize }));
       navigate(`/projects/${project.id}`);
     } catch (error: any) {
-      console.error(error);
-      toast.error(t("errorCreatingProject"));
+      console.error("Erro detalhado ao criar projeto:", error);
+      const details = error?.message || error?.error_description || JSON.stringify(error);
+      
+      const isRelationMissing = details.toLowerCase().includes("relation") && 
+                                (details.toLowerCase().includes("not exist") || details.toLowerCase().includes("não existe"));
+      
+      if (isRelationMissing) {
+        toast.error("⚠️ As tabelas do banco de dados não foram encontradas. Você precisa aplicar as migrations no seu Supabase! Execute o comando 'supabase db push' no terminal ou copie os scripts da pasta '/supabase/migrations/' para o painel de SQL Editor do Supabase.", { duration: 10000 });
+      } else {
+        toast.error(`${t("errorCreatingProject")}: ${details}`);
+      }
     } finally {
       setLoading(false);
     }

@@ -1,3 +1,5 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+/* eslint-disable react-hooks/exhaustive-deps */
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -10,6 +12,7 @@ import { NotificationBell } from "@/components/NotificationBell";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { LanguageToggle } from "@/components/LanguageToggle";
 import { useLanguage } from "@/i18n/LanguageContext";
+import { SupabaseSyncHelper } from "@/components/SupabaseSyncHelper";
 
 interface Project {
   id: string;
@@ -55,9 +58,33 @@ const Dashboard = () => {
 
   useEffect(() => {
     if (user) {
-      fetchProjects();
+      ensureUserProfileAndFetch();
     }
   }, [user]);
+
+  const ensureUserProfileAndFetch = async () => {
+    try {
+      const { data: profileCheck } = await supabase
+        .from("profiles")
+        .select("id")
+        .eq("id", user!.id)
+        .maybeSingle();
+
+      if (!profileCheck) {
+        console.log("Perfil não encontrado no Dashboard, criando...");
+        await supabase
+          .from("profiles")
+          .insert({
+            id: user!.id,
+            full_name: user!.user_metadata?.full_name || user!.email?.split("@")[0] || "User",
+            email: user!.email || "",
+          });
+      }
+    } catch (profileErr) {
+      console.warn("Aviso ao carregar perfil no Dashboard:", profileErr);
+    }
+    fetchProjects();
+  };
 
   const fetchProjects = async () => {
     try {
@@ -70,8 +97,17 @@ const Dashboard = () => {
 
       setProjects(data || []);
     } catch (error: any) {
-      toast.error(t("errorLoadingProjects"));
-      console.error(error);
+      console.error("Erro ao carregar projetos:", error);
+      const details = error?.message || error?.error_description || JSON.stringify(error);
+      
+      const isRelationMissing = details.toLowerCase().includes("relation") && 
+                                (details.toLowerCase().includes("not exist") || details.toLowerCase().includes("não existe"));
+
+      if (isRelationMissing) {
+        toast.error("⚠️ As tabelas do banco de dados não foram encontradas. Você precisa aplicar as migrations no seu Supabase! Execute o comando 'supabase db push' no terminal ou copie os scripts da pasta '/supabase/migrations/' para o painel de SQL Editor do Supabase.", { duration: 10005 });
+      } else {
+        toast.error(`${t("errorLoadingProjects")}: ${details}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -94,8 +130,9 @@ const Dashboard = () => {
       setProjects(projects.filter((p) => p.id !== projectId));
       toast.success(t("projectDeleted"));
     } catch (error: any) {
-      toast.error(t("errorDeletingProject"));
-      console.error(error);
+      console.error("Erro ao deletar projeto:", error);
+      const details = error?.message || error?.error_description || JSON.stringify(error);
+      toast.error(`${t("errorDeletingProject")}: ${details}`);
     }
   };
 
@@ -140,6 +177,7 @@ const Dashboard = () => {
       </header>
 
       <main className="container mx-auto px-4 py-8">
+        <SupabaseSyncHelper />
         {projects.length === 0 ? (
           <div className="text-center py-16">
             <div className="w-24 h-24 mx-auto mb-4 rounded-full bg-gradient-neon flex items-center justify-center shadow-glow">

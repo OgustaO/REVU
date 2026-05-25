@@ -1,6 +1,8 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+/* eslint-disable react-hooks/exhaustive-deps */
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, safeUpload } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { ArrowLeft, Share2, ExternalLink, CheckCircle2, RefreshCw, Lock, LockOpen, History, Plus, Trash2, ImageIcon, X } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -14,6 +16,7 @@ import { ImageVersionHistory } from "@/components/ImageVersionHistory";
 import { useNotificationSounds } from "@/hooks/useNotificationSounds";
 import { LanguageToggle } from "@/components/LanguageToggle";
 import { useLanguage } from "@/i18n/LanguageContext";
+import { SupabaseSyncHelper } from "@/components/SupabaseSyncHelper";
 
 interface Project {
   id: string;
@@ -45,6 +48,24 @@ interface Annotation {
   reply?: string | null;
   reply_at?: string | null;
   author_token?: string | null;
+}
+
+interface ParsedComment {
+  width?: number;
+  height?: number;
+  text: string;
+}
+
+function parseCommentContent(content: string): ParsedComment {
+  const match = content.match(/^\[box_v1:([\d.]+),([\d.]+)\](.*)$/s);
+  if (match) {
+    return {
+      width: parseFloat(match[1]),
+      height: parseFloat(match[2]),
+      text: match[3],
+    };
+  }
+  return { text: content };
 }
 
 const Project = () => {
@@ -137,13 +158,40 @@ const Project = () => {
       if (projectError) throw projectError;
       setProject(projectData);
 
-      const { data: imagesData, error: imagesError } = await supabase
-        .from("project_images")
-        .select("id, image_url, image_name, order_index, approved, approved_at")
-        .eq("project_id", id)
-        .order("order_index");
+      let imagesData = [];
+      try {
+        const { data, error: imagesError } = await supabase
+          .from("project_images")
+          .select("id, image_url, image_name, order_index, approved, approved_at")
+          .eq("project_id", id)
+          .order("order_index");
 
-      if (imagesError) throw imagesError;
+        if (imagesError) throw imagesError;
+        imagesData = data || [];
+      } catch (err: any) {
+        const errMsg = err?.message || "";
+        if (errMsg.includes("approved") || errMsg.includes("does not exist") || errMsg.includes("não existe")) {
+          console.warn("Colunas 'approved' ou 'approved_at' não encontradas. Carregando dados sem elas...");
+          toast.error(
+            "⚠️ Colunas de aprovação não encontradas. Algumas funções de aprovação estão indisponíveis.\n\nPara corrigir, execute no painel SQL Editor do Supabase:\nALTER TABLE project_images ADD COLUMN approved boolean NOT NULL DEFAULT false;\nALTER TABLE project_images ADD COLUMN approved_at timestamp with time zone;",
+            { duration: 15000 }
+          );
+          const { data, error: fallbackError } = await supabase
+            .from("project_images")
+            .select("id, image_url, image_name, order_index")
+            .eq("project_id", id)
+            .order("order_index");
+          
+          if (fallbackError) throw fallbackError;
+          imagesData = (data || []).map(img => ({
+            ...img,
+            approved: false,
+            approved_at: null
+          }));
+        } else {
+          throw err;
+        }
+      }
       setImages(imagesData || []);
 
       if (imagesData && imagesData.length > 0) {
@@ -168,8 +216,9 @@ const Project = () => {
         setAnnotationsByImage(grouped);
       }
     } catch (error: any) {
-      console.error(error);
-      toast.error(t("errorLoadingProject"));
+      console.error("Erro ao carregar projeto:", error);
+      const details = error?.message || error?.error_description || JSON.stringify(error);
+      toast.error(`${t("errorLoadingProject")}: ${details}`);
       navigate("/dashboard");
     } finally {
       setLoading(false);
@@ -228,22 +277,28 @@ const Project = () => {
       const privateStoragePath = `${project.id}/${fileName}`;
 
       // Try to upload to private bucket first
-      const { error: uploadError } = await supabase.storage
-        .from('project-images-private')
-        .upload(privateStoragePath, file, {
+      const { error: uploadError } = await safeUpload(
+        'project-images-private',
+        privateStoragePath,
+        file,
+        {
           cacheControl: '3600',
           upsert: false
-        });
+        }
+      );
 
       if (uploadError) {
         console.error("Private bucket upload failed, falling back to public:", uploadError);
         // Fallback to public bucket
-        const { error: publicUploadError } = await supabase.storage
-          .from('project-images')
-          .upload(privateStoragePath, file, {
+        const { error: publicUploadError } = await safeUpload(
+          'project-images',
+          privateStoragePath,
+          file,
+          {
             cacheControl: '3600',
             upsert: false
-          });
+          }
+        );
 
         if (publicUploadError) throw publicUploadError;
 
@@ -322,22 +377,28 @@ const Project = () => {
         const privateStoragePath = `${project.id}/${fileName}`;
 
         // Try to upload to private bucket first
-        const { error: uploadError } = await supabase.storage
-          .from('project-images-private')
-          .upload(privateStoragePath, file, {
+        const { error: uploadError } = await safeUpload(
+          'project-images-private',
+          privateStoragePath,
+          file,
+          {
             cacheControl: '3600',
             upsert: false
-          });
+          }
+        );
 
         if (uploadError) {
           console.error("Private bucket upload failed, falling back to public:", uploadError);
           // Fallback to public bucket
-          const { error: publicUploadError } = await supabase.storage
-            .from('project-images')
-            .upload(privateStoragePath, file, {
+          const { error: publicUploadError } = await safeUpload(
+            'project-images',
+            privateStoragePath,
+            file,
+            {
               cacheControl: '3600',
               upsert: false
-            });
+            }
+          );
 
           if (publicUploadError) throw publicUploadError;
 
@@ -502,12 +563,15 @@ const Project = () => {
       const fileExt = file.name.split('.').pop();
       const coverFileName = `${project.id}/cover-${Date.now()}.${fileExt}`;
 
-      const { error: uploadError } = await supabase.storage
-        .from('project-images')
-        .upload(coverFileName, file, {
+      const { error: uploadError } = await safeUpload(
+        'project-images',
+        coverFileName,
+        file,
+        {
           cacheControl: '3600',
           upsert: false
-        });
+        }
+      );
 
       if (uploadError) throw uploadError;
 
@@ -618,6 +682,7 @@ const Project = () => {
       </header>
 
       <main className="container mx-auto px-4 py-8">
+        <SupabaseSyncHelper />
         <div className="max-w-4xl mx-auto">
           {/* Cover Image Section */}
           <div className="mb-6">
@@ -832,7 +897,14 @@ const Project = () => {
                                   </Button>
                                 </div>
                               </div>
-                              <p className="text-sm mb-3">{annotation.content}</p>
+                              <p className="text-sm mb-3">
+                                {parseCommentContent(annotation.content).text}
+                                {parseCommentContent(annotation.content).width !== undefined && (
+                                  <span className="ml-2 text-xs text-amber-600 dark:text-amber-400 font-mono bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 rounded border border-amber-200/50">
+                                    [Área Selecionada]
+                                  </span>
+                                )}
+                              </p>
                               
                               {annotation.reply && (
                                 <div className="mt-3 pt-3 border-t border-border/50 bg-muted/30 -mx-4 -mb-4 px-4 py-3 rounded-b-lg">
